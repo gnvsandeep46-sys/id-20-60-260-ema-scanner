@@ -11,8 +11,9 @@ ID_20/60/260 EMA SCANNER (LIVE) -> TELEGRAM
             SHORT -> most down days in last 10 (tie: furthest below EMA20)
   Output  : top 10 LONG + top 10 SHORT (each stock appears once), live bar only -> Telegram.
   Data    : FYERS daily candles (primary, rate-limited) -> Yahoo Finance (optional fallback).
+  Debug   : run the workflow with check_only = true to test ONLY the FYERS login + one data call.
 """
-import hashlib, html, io, os, sys, time
+import base64, hashlib, html, io, json, os, re, sys, time
 import datetime as dt
 from zoneinfo import ZoneInfo
 
@@ -30,15 +31,31 @@ def _env(*names):
     return ""
 
 
+def _plain(v):
+    """Remove stray whitespace / quotes that sneak in when a secret is pasted."""
+    return "".join((v or "").split()).strip("\"'")
+
+
+def _token(v):
+    """Clean a pasted FYERS token: drops quotes, 'NAME=' / 'Bearer ' prefixes, whitespace/newlines, 'APPID:' prefix."""
+    v = (v or "").strip().strip("\"'").strip()
+    v = re.sub(r"^(?:[A-Za-z_]+\s*=\s*|Bearer\s+)", "", v)
+    v = "".join(v.split()).strip("\"'")
+    if ":" in v:
+        v = v.split(":", 1)[1]
+    return v
+
+
 # ---------------- SECRETS (GitHub Actions -> env) ----------------
-BOT_TOKEN = _env("TELEGRAM_BOT_KEY", "TELEGRAM_BOT_TOKEN", "BOT_TOKEN")
-CHAT_ID = _env("TELEGRAM_CHAT_ID", "CHAT_ID")
-FYERS_CLIENT_ID = _env("FYERS_CLIENT_ID", "FYERS_APP_ID")      # e.g. ABCD1234-100
-FYERS_SECRET = _env("FYERS_SECRET_KEY")
-FYERS_PIN = _env("FYERS_PIN")
-FYERS_REFRESH = _env("FYERS_REFRESH_TOKEN")                    # valid ~15 days
-FYERS_ACCESS = _env("FYERS_ACCESS_TOKEN")                      # optional, expires daily
+BOT_TOKEN = _plain(_env("TELEGRAM_BOT_KEY", "TELEGRAM_BOT_TOKEN", "BOT_TOKEN"))
+CHAT_ID = _plain(_env("TELEGRAM_CHAT_ID", "CHAT_ID"))
+FYERS_CLIENT_ID = _plain(_env("FYERS_CLIENT_ID", "FYERS_APP_ID"))      # e.g. ABCD1234-100
+FYERS_SECRET = _plain(_env("FYERS_SECRET_KEY"))
+FYERS_PIN = re.sub(r"\D", "", _env("FYERS_PIN"))                       # digits only
+FYERS_REFRESH = _token(_env("FYERS_REFRESH_TOKEN"))                    # valid ~15 days
+FYERS_ACCESS = _token(_env("FYERS_ACCESS_TOKEN"))                      # optional, expires daily 06:30 IST
 FORCE_RUN = _env("FORCE_RUN").lower() == "true"
+CHECK_ONLY = _env("CHECK_ONLY").lower() == "true"
 
 # ---------------- CONFIG ----------------
 TITLE = "ID_20/60/260 EMA"
@@ -108,6 +125,15 @@ for _sec, _names in _SECTOR_STOCKS.items():
         STOCK_SECTOR[_s] = _sec
 
 
+def _mask(text):
+    """Never let a secret reach the logs."""
+    text = str(text)
+    for secret in (BOT_TOKEN, FYERS_SECRET, FYERS_REFRESH, FYERS_ACCESS):
+        if secret and len(secret) >= 8:
+            text = text.replace(secret, "***")
+    return text
+
+
 # =====================================================================
 # TELEGRAM
 # =====================================================================
@@ -130,10 +156,10 @@ def send_telegram(text):
             r = requests.post(url, data={"chat_id": CHAT_ID, "text": c, "parse_mode": "HTML"}, timeout=20)
             if not r.ok:
                 ok = False
-                print("[ERROR] Telegram:", r.status_code, r.text[:200])
+                print("[ERROR] Telegram:", r.status_code, _mask(r.text[:200]))
         except Exception as e:
             ok = False
-            print("[ERROR] Telegram request failed:", str(e).replace(BOT_TOKEN, "***")[:120])
+            print("[ERROR] Telegram request failed:", _mask(str(e))[:120])
         time.sleep(0.4)
     return ok
 
@@ -173,20 +199,57 @@ def load_universe():
 
 
 # =====================================================================
-# DATA FEED  (FYERS first, Yahoo optional fallback)
+# FYERS LOGIN HELPERS
 # =====================================================================
-def refresh_access_token():
-    app_hash = hashlib.sha256(("%s:%s" % (FYERS_CLIENT_ID, FYERS_SECRET)).encode()).hexdigest()
+def jwt_info(tok):
+    """Decode (WITHOUT verifying) a FYERS JWT -> (n_parts, sub, expiry|None). Never raises, never prints the token."""
+    parts = tok.split(".")
+    sub, exp = "", None
     try:
-        r = requests.post("https://api-t1.fyers.in/api/v3/validate-refresh-token",
-                          json={"grant_type": "refresh_token", "appIdHash": app_hash,
-                                "refresh_token": FYERS_REFRESH, "pin": FYERS_PIN}, timeout=20)
-        j = r.json()
-    except Exception as e:
-        return "", "refresh request failed: %s" % str(e)[:80]
-    if j.get("s") == "ok" and j.get("access_token"):
-        return j["access_token"], ""
-    return "", "refresh rejected: %s" % str(j.get("message", j))[:100]
+        p = parts[1] + "=" * (-len(parts[1]) % 4)
+        d = json.loads(base64.urlsafe_b64decode(p.encode()))
+        sub = str(d.get("sub", ""))
+        if d.get("exp"):
+            exp = dt.datetime.fromtimestamp(int(d["exp"]), IST)
+    except Exception:
+        pass
+    return len(parts), sub, exp
+
+
+def token_problems(tok, want_refresh):
+    """Human-readable problems with a pasted token ([] if it looks fine)."""
+    n, sub, exp = jwt_info(tok)
+    out = []
+    if n != 3:
+        out.append("does not look like a FYERS token (expected 3 parts separated by dots - truncated or extra text pasted?)")
+        return out
+    if want_refresh and "access" in sub.lower():
+        out.append("is an ACCESS token (valid for one day), not a refresh token")
+    if exp and exp < dt.datetime.now(IST):
+        out.append("expired on %s" % exp.strftime("%d-%b-%Y %H:%M IST"))
+    return out
+
+
+def refresh_access_token():
+    """Exchange the refresh token for a fresh access token. Returns (token, error_text)."""
+    app_hash = hashlib.sha256(("%s:%s" % (FYERS_CLIENT_ID, FYERS_SECRET)).encode()).hexdigest()
+    last = ""
+    for _ in range(2):
+        try:
+            r = requests.post("https://api-t1.fyers.in/api/v3/validate-refresh-token",
+                              json={"grant_type": "refresh_token", "appIdHash": app_hash,
+                                    "refresh_token": FYERS_REFRESH, "pin": FYERS_PIN}, timeout=20)
+            j = r.json()
+        except Exception as e:
+            last = "network error: %s" % _mask(str(e))[:60]
+            time.sleep(2)
+            continue
+        if j.get("s") == "ok" and j.get("access_token"):
+            return j["access_token"], ""
+        err = "FYERS code %s: %s" % (j.get("code"), _mask(j.get("message", ""))[:100])
+        print("[FYERS] refresh response ->", err, "| HTTP", r.status_code)
+        return "", err
+    return "", last
 
 
 def candles_to_series(candles):
@@ -197,11 +260,15 @@ def candles_to_series(candles):
     return s[~s.index.duplicated(keep="last")].sort_index()
 
 
+# =====================================================================
+# DATA FEED  (FYERS first, Yahoo optional fallback)
+# =====================================================================
 class Feed:
     def __init__(self):
         self.notes, self.fy, self.alive = [], None, False
         self.n_fyers = self.n_yahoo = 0
         self.src = {}                                  # key -> "fy" | "yf"
+        self.last_err, self.errs_shown = "", 0
         self.gap = 60.0 / max(FYERS_MAX_PER_MIN, 1)
         self.last_call = 0.0
         self.end = dt.datetime.now(IST).date()
@@ -212,25 +279,48 @@ class Feed:
             self.notes.append(msg)
 
     def _init_fyers(self):
+        flag = lambda v: "set" if v else "MISSING"
+        print("[FYERS] secrets: client_id=%s secret_key=%s pin=%s refresh_token=%s access_token(optional)=%s"
+              % (flag(FYERS_CLIENT_ID), flag(FYERS_SECRET), flag(FYERS_PIN), flag(FYERS_REFRESH), flag(FYERS_ACCESS)))
         if not FYERS_CLIENT_ID:
-            self.note("FYERS_CLIENT_ID not set - using Yahoo Finance.")
+            self.note("FYERS_CLIENT_ID is missing in this repo's secrets - using Yahoo Finance.")
             return
-        token = FYERS_ACCESS
-        if not token:
-            if FYERS_SECRET and FYERS_PIN and FYERS_REFRESH:
+        if not re.match(r"^[A-Za-z0-9]+-\d+$", FYERS_CLIENT_ID):
+            self.note("FYERS_CLIENT_ID looks wrong: it must be the full App ID such as ABCD1234-100 (with the -100 part).")
+        token, errs = "", []
+
+        if FYERS_REFRESH:
+            n, sub, exp = jwt_info(FYERS_REFRESH)
+            print("[FYERS] refresh_token slot: parts=%d type=%s expires=%s"
+                  % (n, sub or "?", exp.strftime("%d-%b-%Y %H:%M IST") if exp else "?"))
+            probs = token_problems(FYERS_REFRESH, True)
+            if "access" in sub.lower() and not (exp and exp < dt.datetime.now(IST)):
+                token = FYERS_REFRESH                  # an access token was pasted into the refresh slot: still usable today
+                self.note("FYERS_REFRESH_TOKEN contains an ACCESS token. It works only until %s; paste the "
+                          "REFRESH token for daily runs." % (exp.strftime("%d-%b %H:%M IST") if exp else "06:30 IST tomorrow"))
+            elif FYERS_SECRET and FYERS_PIN:
                 token, err = refresh_access_token()
                 if not token:
-                    self.note("FYERS login failed (%s) - renew FYERS_REFRESH_TOKEN. Using Yahoo Finance." % err)
-                    return
+                    errs.append("login failed (%s)%s" % (err, ("; FYERS_REFRESH_TOKEN " + "; ".join(probs)) if probs else ""))
             else:
-                self.note("FYERS secrets incomplete - using Yahoo Finance.")
-                return
+                errs.append("FYERS_SECRET_KEY and/or FYERS_PIN is missing")
+        if not token and FYERS_ACCESS:
+            probs = token_problems(FYERS_ACCESS, False)
+            if probs:
+                errs.append("FYERS_ACCESS_TOKEN " + "; ".join(probs))
+            else:
+                token = FYERS_ACCESS
+        if not token:
+            if not FYERS_REFRESH and not FYERS_ACCESS:
+                errs.append("FYERS_REFRESH_TOKEN is missing")
+            self.note("FYERS unavailable: %s - using Yahoo Finance." % "; ".join(errs))
+            return
         try:
             from fyers_apiv3 import fyersModel
             self.fy = fyersModel.FyersModel(client_id=FYERS_CLIENT_ID, token=token, is_async=False, log_path="")
             self.alive = True
         except Exception as e:
-            self.note("FYERS SDK error (%s) - using Yahoo Finance." % str(e)[:80])
+            self.note("FYERS SDK error (%s) - using Yahoo Finance." % _mask(str(e))[:80])
 
     def _call(self, symbol, d_from, d_to):
         """One paced FYERS history call. Returns (series|None, 'ok'|'nodata'|'fatal')."""
@@ -242,18 +332,30 @@ class Feed:
             r = self.fy.history(data={"symbol": symbol, "resolution": "D", "date_format": "1",
                                       "range_from": d_from.strftime("%Y-%m-%d"),
                                       "range_to": d_to.strftime("%Y-%m-%d"), "cont_flag": "1"})
-        except Exception:
+        except Exception as e:
+            self.last_err = "exception: %s" % _mask(str(e))[:80]
             return None, "nodata"
         if r.get("s") == "ok" and r.get("candles"):
             return candles_to_series(r["candles"]), "ok"
-        code, msg = r.get("code"), str(r.get("message", "")).lower()
-        if (isinstance(code, int) and abs(code) == 429) or "limit" in msg:
+        code, raw_msg = r.get("code"), str(r.get("message", ""))
+        msg = raw_msg.lower()
+        self.last_err = "code %s: %s" % (code, _mask(raw_msg)[:80])
+        if self.errs_shown < 3:
+            print("[FYERS] %s -> %s" % (symbol, self.last_err))
+            self.errs_shown += 1
+        if (isinstance(code, int) and code in (-360, -429, 429)) or "limit" in msg or "too many" in msg:
             self.alive = False
-            self.note("FYERS rate limit hit - remaining symbols taken from Yahoo Finance.")
+            self.note("FYERS rate limit hit (%s) - remaining symbols taken from Yahoo Finance." % self.last_err)
+            return None, "fatal"
+        if code == -352:
+            self.alive = False
+            self.note("FYERS says the App ID is invalid (%s) - check FYERS_CLIENT_ID. Remaining symbols from Yahoo Finance."
+                      % self.last_err)
             return None, "fatal"
         if (isinstance(code, int) and code in (-8, -15, -16, -17, 401, 403)) or "token" in msg or "authenticate" in msg:
             self.alive = False
-            self.note("FYERS token rejected - renew FYERS_REFRESH_TOKEN. Remaining symbols from Yahoo Finance.")
+            self.note("FYERS rejected the access token (%s) - check FYERS_REFRESH_TOKEN, FYERS_SECRET_KEY and FYERS_PIN "
+                      "belong to the SAME FYERS app. Remaining symbols from Yahoo Finance." % self.last_err)
             return None, "fatal"
         return None, "nodata"
 
@@ -397,7 +499,28 @@ def live_ok(ser, market_date):
     return ser is not None and len(ser) >= MIN_BARS_SECTOR and ser.index[-1].date() == market_date
 
 
+def fyers_check():
+    """check_only mode: test the FYERS login + one data call, report to Telegram, no scan."""
+    feed = Feed()
+    if feed.alive:
+        s, _ = feed._call(NIFTY_INDEX[0], feed.end - dt.timedelta(days=30), feed.end)
+        if s is not None and len(s):
+            msg = "FYERS check OK: login worked and NIFTY 50 history returned %d daily bars (last bar %s)." % (
+                len(s), s.index[-1].strftime("%d-%b-%Y"))
+        else:
+            msg = "FYERS check FAILED: login worked but the data call failed (%s)." % (feed.last_err or "no data")
+    else:
+        msg = "FYERS check FAILED. " + " ".join(feed.notes)
+    for n in feed.notes:
+        if feed.alive:
+            msg += "\n- " + n
+    print(msg)
+    return 0 if send_telegram("<b>%s</b>\n%s" % (TITLE, html.escape(msg))) else 1
+
+
 def main():
+    if CHECK_ONLY:
+        return fyers_check()
     now = dt.datetime.now(IST)
     if not FORCE_RUN and now.weekday() >= 5:
         print("Weekend - nothing to do.")
@@ -497,6 +620,16 @@ def main():
     print("Data source: FYERS %d | Yahoo %d | missing/stale %d | short history %d"
           % (feed.n_fyers, feed.n_yahoo, missing, short_hist))
     print("Signals: LONG %d | SHORT %d (showing top %d each)" % (len(long_rows), len(short_rows), TOP_N))
+
+    if elig and missing > 0.5 * len(elig):
+        # most data is missing -> an (almost) empty card would be misleading; say so instead
+        warn = ("<b>%s</b>\n%s\n\nScan INCOMPLETE: no live data for %d of %d stocks, so signals are not reliable."
+                % (TITLE, now.strftime("%H:%M IST | %d-%b-%Y"), missing, len(elig)))
+        if feed.notes:
+            warn += "\n" + "\n".join("- " + html.escape(n) for n in feed.notes)
+        print(warn)
+        send_telegram(warn)
+        return 1
 
     card = build_card(now, market_date, longs, shorts)
     print(card)

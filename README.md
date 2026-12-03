@@ -26,7 +26,8 @@ so avoid scheduling two FYERS projects at the same minute.
 * Only the latest (live) bar is evaluated; stale/missing bars are skipped. Market holidays are detected
   automatically (no live NIFTY bar for today -> run skipped).
 * Data: FYERS first (paced under the 50/min Standard-plan limit); Yahoo Finance is an optional fallback
-  (needs `yfinance`, installed by requirements.txt). A "Scanner note" is sent to Telegram when it is used.
+  (needs `yfinance`, installed by requirements.txt). A "Scanner note" is sent to Telegram when it is used,
+  and it states the exact reason FYERS was not used.
 
 ## GitHub secrets (Settings -> Secrets and variables -> Actions -> New repository secret)
 
@@ -34,10 +35,16 @@ so avoid scheduling two FYERS projects at the same minute.
 |---|---|
 | TELEGRAM_BOT_KEY | Telegram bot token |
 | TELEGRAM_CHAT_ID | Telegram chat id |
-| FYERS_CLIENT_ID | FYERS App ID (e.g. ABCD1234-100) |
-| FYERS_SECRET_KEY | FYERS App secret |
+| FYERS_CLIENT_ID | FULL FYERS App ID, e.g. ABCD1234-100 |
+| FYERS_SECRET_KEY | App secret of the SAME app |
 | FYERS_PIN | FYERS login PIN |
-| FYERS_REFRESH_TOKEN | from `fyers_get_refresh_token.py` (renew every ~15 days) |
+| FYERS_REFRESH_TOKEN | the REFRESH token from `fyers_get_refresh_token.py` (valid ~15 days) |
+| FYERS_ACCESS_TOKEN | optional: a same-day access token (expires 06:30 IST); only used if the refresh login fails |
 
-Test on GitHub: Actions -> ID 20-60-260 EMA Scanner -> Run workflow (force_run is ticked by default).
-To test inside Databricks instead, first run `%pip install fyers-apiv3 yfinance` in a cell.
+Names must match exactly (no spaces). The client id, secret and refresh token must all come from the same FYERS app.
+
+## Testing
+* Actions -> ID 20-60-260 EMA Scanner -> Run workflow:
+  * `check_only` ticked  -> tests ONLY the FYERS login + one data call (~30 s) and reports the result to Telegram.
+  * `force_run` ticked   -> runs the full scan even when the market is closed.
+* To test inside Databricks instead, first run `%pip install fyers-apiv3 yfinance` in a cell.
